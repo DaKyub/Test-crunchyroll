@@ -51,6 +51,8 @@ data class CardItem(
     val wide: Boolean = false,
     /** Plateformes affichées en badges sur l'affiche ("Crunchyroll", "ADN", "Netflix"…). */
     val badges: List<String> = emptyList(),
+    /** Lignes de sous-titre affichées avant de couper. */
+    val subtitleLines: Int = 1,
 ) {
     val imageUrl: String? get() = if (wide) series.wideUrl ?: series.posterUrl else series.posterUrl ?: series.wideUrl
 

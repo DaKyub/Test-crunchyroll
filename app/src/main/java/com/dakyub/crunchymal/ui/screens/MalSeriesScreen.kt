@@ -139,7 +139,7 @@ fun MalSeriesScreen(malId: Int, onOpenSeries: (SeriesRef) -> Unit, onOpenMal: (I
                                         anime.type?.uppercase(),
                                         airingLabel(anime.airing),
                                         anime.episodes?.let { "$it ép." },
-                                        anime.startYear?.toString(),
+                                        anime.release,
                                     ).joinToString(" · "),
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,

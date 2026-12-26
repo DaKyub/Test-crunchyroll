@@ -33,13 +33,16 @@ data class SequelInfo(
     val checkedAt: Long = 0,
     /** Début de diffusion complet (« 2019-07-05 »), pour l'ordre chronologique de la licence. */
     val startDate: String? = null,
+    val startSeason: String? = null,
+    /** Fiche lue avec sa date et sa saison (faux : ancien cache, à relire sans attendre 3 jours). */
+    val dated: Boolean = false,
 ) {
     val aired: Boolean get() = airing == "currently_airing" || airing == "finished_airing"
 
     fun toAnime() = MalAnime(
         malId = malId, title = title, titleEnglish = titleEnglish, titleJapanese = null, synonyms = emptyList(),
         score = score, scoredBy = null, type = type, episodes = null, startYear = startYear,
-        pictureUrl = picture, airing = airing, startDate = startDate,
+        pictureUrl = picture, airing = airing, startDate = startDate, startSeason = startSeason,
     )
 }
 
@@ -71,10 +74,14 @@ class SequelsRepository(context: Context, private val mal: MalRepository, privat
     private val _sequels = MutableStateFlow(sorted(data.sequels.values))
     val sequels: StateFlow<List<SequelInfo>> = _sequels
 
-    /** En diffusion d'abord, puis à venir, puis déjà sorties (les plus récentes d'abord). */
-    private fun sorted(list: Collection<SequelInfo>): List<SequelInfo> = list.sortedWith(
-        compareBy<SequelInfo>({ when (it.airing) { "currently_airing" -> 0; "not_yet_aired" -> 1; else -> 2 } }, { -(it.startYear ?: 0) })
-    )
+    /** En diffusion d'abord, puis à venir (la prochaine d'abord, sans date à la fin), puis déjà sorties (les plus récentes d'abord). */
+    private fun sorted(list: Collection<SequelInfo>): List<SequelInfo> {
+        fun date(s: SequelInfo) = s.startDate ?: s.startYear?.toString()
+        val upcoming = list.filter { it.airing == "not_yet_aired" }.sortedBy { (date(it) ?: "9999").padEnd(10, '~') }
+        val released = list.filter { it.airing != "not_yet_aired" }.sortedByDescending { date(it).orEmpty() }
+        val (airing, finished) = released.partition { it.airing == "currently_airing" }
+        return airing + upcoming + finished
+    }
 
     /** Met à jour les suites (appels MAL limités : au plus 120 animes terminés vérifiés par passage). */
     suspend fun refresh(crunchyrollEnabled: Boolean) = mutex.withLock {
@@ -94,9 +101,10 @@ class SequelsRepository(context: Context, private val mal: MalRepository, privat
         }.filter { it.first !in inList }.distinctBy { it.first }
         val infos = candidates.mapNotNull { (id, from) ->
             val existing = data.sequels[id]
-            if (existing != null && now - existing.checkedAt < DETAILS_TTL) return@mapNotNull existing.copy(prequelTitle = from)
+            if (existing != null && existing.dated && now - existing.checkedAt < DETAILS_TTL) return@mapNotNull existing.copy(prequelTitle = from)
             val anime = runCatching { mal.details(id) }.getOrNull() ?: return@mapNotNull existing
-            SequelInfo(id, anime.title, anime.titleEnglish, anime.pictureUrl, anime.airing, anime.type, anime.startYear, anime.score, from, now)
+            SequelInfo(id, anime.title, anime.titleEnglish, anime.pictureUrl, anime.airing, anime.type, anime.startYear, anime.score, from, now,
+                startDate = anime.startDate, startSeason = anime.startSeason, dated = true)
         }
         update { it.copy(sequels = infos.associateBy { info -> info.malId }) }
         save()
@@ -153,10 +161,10 @@ class SequelsRepository(context: Context, private val mal: MalRepository, privat
 
     /** Fiche (en cache 3 jours) d'un anime de la licence ; ancienne fiche ou celle sans date redemandée. */
     private suspend fun info(id: Int, now: Long): SequelInfo? =
-        data.known[id]?.takeIf { now - it.checkedAt < DETAILS_TTL && it.startDate != null }
+        data.known[id]?.takeIf { now - it.checkedAt < DETAILS_TTL && it.dated }
             ?: runCatching { mal.details(id, priority = true) }.getOrNull()?.let { anime ->
                 SequelInfo(id, anime.title, anime.titleEnglish, anime.pictureUrl, anime.airing, anime.type, anime.startYear, anime.score,
-                    checkedAt = now, startDate = anime.startDate ?: anime.startYear?.toString())
+                    checkedAt = now, startDate = anime.startDate, startSeason = anime.startSeason, dated = true)
                     .also { info -> update { it.copy(known = it.known + (id to info)) } }
             }
             ?: data.known[id]

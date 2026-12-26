@@ -1,5 +1,12 @@
 package com.dakyub.crunchymal.data.plex
 
+import kotlinx.serialization.encodeToString
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.async
 import android.content.Context
 import com.dakyub.crunchymal.data.Http
 import com.dakyub.crunchymal.data.HttpException
@@ -39,6 +46,27 @@ private data class PlexResource(
     val owned: Boolean = false,
     val connections: List<PlexConnection> = emptyList(),
 )
+
+@Serializable
+private data class PlexHomeUser(
+    val id: Long = 0,
+    val uuid: String = "",
+    val title: String = "",
+    /** Un code PIN est demandé pour passer sur ce profil. */
+    val protected: Boolean = false,
+)
+
+@Serializable
+private data class PlexHome(val users: List<PlexHomeUser> = emptyList())
+
+@Serializable
+private data class PlexUser(val id: Long = 0, val authToken: String? = null)
+
+/** Profil du foyer Plex. [token] : accès au serveur en tant que ce profil ; sinon [problem] dit pourquoi il n'est pas lu. */
+@Serializable
+data class PlexProfile(val name: String, val own: Boolean = false, val token: String? = null, val problem: String? = null) {
+    val readable: Boolean get() = own || token != null
+}
 
 /** Identifiant externe d'un élément Plex (« tmdb://1234 », « tvdb://… », « imdb://… »). */
 @Serializable
@@ -107,7 +135,12 @@ data class PlexItem(
     val grandparentKey: String? = null,
     /** Compte qui a regardé (1 = propriétaire du serveur). */
     @SerialName("accountID") val accountId: Int? = null,
+    /** « Reprendre » : profils Plex qui en sont à cet épisode (vide s'il n'y a qu'un profil). Ajouté par l'app. */
+    val profiles: List<String> = emptyList(),
 ) {
+    /** Badges de la carte « Reprendre » : « Plex », ou « Plex · Prénom » avec plusieurs profils. */
+    val deckBadges: List<String> get() = listOf(if (profiles.isEmpty()) "Plex" else "Plex · " + profiles.joinToString(", "))
+
     val watched: Boolean get() = viewCount > 0
     val episodeLabel: String get() = "S${parentIndex ?: "?"} E${index ?: "?"}"
 }
@@ -227,6 +260,74 @@ class PlexApi(context: Context) {
         prefs.edit().clear().putString("client_id", keep).apply()
         _connected.value = false
         _login.value = null
+        _profiles.value = emptyList()
+        profilesAt = 0
+    }
+
+    /** Lire « Reprendre » de tous les profils du foyer (sinon seulement celui du compte connecté). */
+    var allProfiles: Boolean
+        get() = prefs.getBoolean("all_profiles", true)
+        set(value) = prefs.edit().putBoolean("all_profiles", value).apply()
+
+    private val _profiles = MutableStateFlow(
+        runCatching { Http.json.decodeFromString<List<PlexProfile>>(prefs.getString("profiles", null).orEmpty()) }.getOrDefault(emptyList())
+    )
+    /** Profils du foyer Plex connus (vide : compte sans foyer, ou pas encore lus). */
+    val profiles: StateFlow<List<PlexProfile>> = _profiles
+    @Volatile private var profilesAt = 0L
+    @Volatile private var profilesError: String? = null
+    private val profilesLock = Mutex()
+
+    /**
+     * Relit les profils du foyer et l'accès de chacun au serveur, comme le fait l'app Plex pour changer de
+     * profil (au plus une fois par jour, ou toutes les 10 min après un échec). Un profil protégé par un code
+     * PIN n'est pas lu. Les profils déjà connus sont gardés si plex.tv ne répond pas.
+     */
+    suspend fun refreshProfiles() = profilesLock.withLock {
+        if (accountToken.isBlank() || System.currentTimeMillis() < profilesAt) return@withLock
+        val result = runCatching {
+            withContext(Dispatchers.IO) {
+                val me = Http.json.decodeFromString<PlexUser>(
+                    Http.client.fetch(plexTv("https://plex.tv/api/v2/user").header("X-Plex-Token", accountToken).build())
+                )
+                val home = Http.json.decodeFromString<PlexHome>(
+                    Http.client.fetch(plexTv("https://plex.tv/api/v2/home/users").header("X-Plex-Token", accountToken).build())
+                )
+                coroutineScope { home.users.map { user -> async { profile(user, own = user.id == me.id) } }.awaitAll() }
+            }
+        }
+        profilesError = result.exceptionOrNull()?.let { "${it.javaClass.simpleName} ${it.message?.take(100)}" }
+        val list = result.getOrNull()
+        // Un échec passager (réseau) garde l'accès déjà obtenu pour ce profil.
+        val known = _profiles.value.associateBy { it.name }
+        val merged = list?.map { p -> if (p.readable || p.problem != UNREACHABLE) p else known[p.name]?.takeIf { it.readable } ?: p }
+        val complete = list != null && list.none { it.problem == UNREACHABLE }
+        profilesAt = System.currentTimeMillis() + if (complete) 24L * 3600_000 else 10L * 60_000
+        if (merged != null && prefs.contains("server_uri")) {
+            _profiles.value = merged
+            prefs.edit().putString("profiles", Http.json.encodeToString(merged)).apply()
+        }
+    }
+
+    private suspend fun profile(user: PlexHomeUser, own: Boolean): PlexProfile {
+        if (own) return PlexProfile(user.title, own = true)
+        if (user.protected) return PlexProfile(user.title, problem = "protégé par un code PIN")
+        return try {
+            val token = Http.json.decodeFromString<PlexUser>(
+                Http.client.fetch(
+                    plexTv("https://plex.tv/api/v2/home/users/${user.uuid}/switch").header("X-Plex-Token", accountToken)
+                        .post(ByteArray(0).toRequestBody(null)).build()
+                )
+            ).authToken ?: return PlexProfile(user.title, problem = "accès refusé par Plex")
+            val access = Http.json.decodeFromString<List<PlexResource>>(
+                Http.client.fetch(plexTv("https://plex.tv/api/v2/resources?includeHttps=1").header("X-Plex-Token", token).build())
+            ).firstOrNull { it.clientIdentifier == machineId }?.accessToken
+            if (access == null) PlexProfile(user.title, problem = "pas d'accès à ce serveur") else PlexProfile(user.title, token = access)
+        } catch (e: HttpException) {
+            PlexProfile(user.title, problem = if (e.code in 400..499 && e.code != 429) "accès refusé par Plex (${e.code})" else UNREACHABLE)
+        } catch (e: IOException) {
+            PlexProfile(user.title, problem = UNREACHABLE)
+        }
     }
 
     /** Serveur : connexion abandonnée après 4 s (et non 20) ; la lecture d'une grande bibliothèque peut être longue. */
@@ -236,10 +337,11 @@ class PlexApi(context: Context) {
     @Volatile private var unreachableUntil = 0L
     @Volatile private var lastRediscovery = 0L
 
-    private suspend fun get(path: String): PlexContainer {
+    /** [token] : accès d'un autre profil ; null = compte connecté. */
+    private suspend fun get(path: String, token: String? = null): PlexContainer {
         if (System.currentTimeMillis() < unreachableUntil) throw IOException("Serveur Plex injoignable (nouvel essai dans quelques minutes)")
         return try {
-            request(path).also { unreachableUntil = 0 }
+            request(path, token).also { unreachableUntil = 0 }
         } catch (e: IOException) {
             if (e is HttpException) throw e
             // Adresse changée sur le réseau (nouvelle IP…) : on cherche à nouveau le serveur, au plus une fois
@@ -248,7 +350,7 @@ class PlexApi(context: Context) {
             if (accountToken.isNotBlank() && now - lastRediscovery > PAUSE_MS) {
                 lastRediscovery = now
                 if (runCatching { connect(accountToken) }.isSuccess) {
-                    runCatching { return request(path) }
+                    runCatching { return request(path, token) }
                 }
             }
             unreachableUntil = System.currentTimeMillis() + PAUSE_MS
@@ -256,12 +358,12 @@ class PlexApi(context: Context) {
         }
     }
 
-    private suspend fun request(path: String): PlexContainer {
+    private suspend fun request(path: String, token: String?): PlexContainer {
         val url = (serverUri + path).toHttpUrl()
         val body = server.fetch(
             Request.Builder().url(url)
                 .header("Accept", "application/json")
-                .header("X-Plex-Token", serverToken)
+                .header("X-Plex-Token", token ?: serverToken)
                 .header("X-Plex-Client-Identifier", clientId)
                 .build()
         )
@@ -303,8 +405,46 @@ class PlexApi(context: Context) {
         get("/status/sessions/history/all?sort=viewedAt:desc&X-Plex-Container-Start=0&X-Plex-Container-Size=$size").items
             .filter { it.type == "episode" && (it.accountId == null || it.accountId == 1) }
 
-    /** « Reprendre » : épisodes en cours ou suivants (On Deck). */
-    suspend fun onDeck(): List<PlexItem> = get("/library/onDeck").items.filter { it.type == "episode" }
+    /**
+     * « Reprendre » : épisodes en cours ou suivants (On Deck) de tous les profils du foyer, du plus récemment
+     * regardé au plus ancien. Un même épisode en cours sur plusieurs profils donne une seule carte. Un profil
+     * illisible n'empêche pas d'afficher les autres.
+     */
+    suspend fun onDeck(): List<PlexItem> = coroutineScope {
+        val own = async { deck(null) }
+        if (allProfiles) {
+            // Première fois : on laisse 8 s à la lecture des profils ; ensuite elle se fait en arrière-plan.
+            val refresh = scope.launch { runCatching { refreshProfiles() } }
+            if (_profiles.value.isEmpty()) withTimeoutOrNull(8_000) { refresh.join() }
+        }
+        val others = if (allProfiles) _profiles.value.filter { it.token != null } else emptyList()
+        val decks = others.map { p ->
+            async {
+                p.name to try {
+                    deck(p.token)
+                } catch (e: IOException) {
+                    // Accès expiré : profils relus au prochain chargement.
+                    if (e is HttpException && e.code == 401) profilesAt = 0
+                    emptyList()
+                }
+            }
+        }
+        val ownName = _profiles.value.firstOrNull { it.own }?.name ?: "moi"
+        if (others.isEmpty()) return@coroutineScope own.await()
+        (listOf(ownName to own.await()) + decks.awaitAll())
+            .flatMap { (name, items) -> items.map { name to it } }
+            .groupBy { it.second.ratingKey }.values
+            .map { same -> same.maxBy { it.second.lastViewedAt }.second.copy(profiles = same.map { it.first }.distinct()) }
+            .sortedByDescending { it.lastViewedAt }
+    }
+
+    /** On Deck d'un profil. Un épisode suivant jamais lu n'a pas de date : il prend celle de l'épisode qui le précède. */
+    private suspend fun deck(token: String?): List<PlexItem> {
+        var last = 0L
+        return get("/library/onDeck", token).items.filter { it.type == "episode" }.map { item ->
+            if (item.lastViewedAt > 0) item.also { last = it.lastViewedAt } else item.copy(lastViewedAt = last)
+        }
+    }
 
     suspend fun item(ratingKey: String): PlexItem? = get("/library/metadata/$ratingKey").items.firstOrNull()
 
@@ -369,6 +509,15 @@ class PlexApi(context: Context) {
         listOfNotNull("127.0.0.1", lan).distinct().forEach { host -> lines += "- ${where(host)} : ${probe("http://$host:32500")}" }
 
         lines += ""
+        runCatching { refreshProfiles() }
+        lines += "Profils du foyer Plex : ${_profiles.value.size}" + (profilesError?.let { " · erreur $it" } ?: "") + if (allProfiles) "" else " · option désactivée"
+        _profiles.value.forEachIndexed { i, p ->
+            // Noms omis (dépôt public).
+            val deck = if (p.readable) runCatching { deck(p.token).size }.fold({ "$it épisode(s) à reprendre" }, { "erreur ${it.message?.take(100)}" }) else p.problem
+            lines += "- profil ${i + 1}${if (p.own) " (compte connecté)" else ""} : $deck"
+        }
+
+        lines += ""
         val gdm = discoverPlexPlayers()
         lines += "Découverte réseau GDM (UDP 32412) : ${gdm.size} réponse(s)"
         gdm.forEach { p ->
@@ -411,6 +560,7 @@ class PlexApi(context: Context) {
 
     private companion object {
         const val PAGE = 300
+        const val UNREACHABLE = "plex.tv ne répond pas"
         /** Pause après un échec de connexion au serveur, et délai entre deux recherches de son adresse. */
         const val PAUSE_MS = 5L * 60 * 1000
     }

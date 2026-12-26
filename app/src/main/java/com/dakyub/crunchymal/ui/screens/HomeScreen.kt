@@ -332,14 +332,17 @@ class HomeViewModel(private val graph: Graph) : ViewModel() {
             val index = loaders.indexOfFirst { it.second === loader }
             if (index < 0) continue
             viewModelScope.launch {
-                runCatching { loader() }.onSuccess {
-                    if (index < results.size && loaders.getOrNull(index)?.second === loader) {
-                        results[index] = it
-                        publish()
-                    }
-                }
+                runCatching { loader() }.onSuccess { replaceRow(loader, it) }
             }
         }
+    }
+
+    /** Remplace le contenu d'une rangée déjà affichée (sans effet si l'accueil a été rechargé autrement). */
+    private fun replaceRow(loader: suspend () -> List<CardItem>, items: List<CardItem>) {
+        val index = loaders.indexOfFirst { it.second === loader }
+        if (index < 0 || index >= results.size) return
+        results[index] = items
+        publish()
     }
 
     private fun row(block: suspend () -> List<CardItem>): suspend () -> List<CardItem> = block
@@ -350,27 +353,39 @@ class HomeViewModel(private val graph: Graph) : ViewModel() {
 
     /**
      * Suites (en cours, à venir, sorties) des séries terminées sur MAL et absentes de la liste. Rangée tirée
-     * du cache ; la mise à jour (appels MAL) se fait en arrière-plan et sert au chargement suivant.
+     * du cache, puis remplacée sur place si la mise à jour (appels MAL, en arrière-plan) y change quelque chose.
      */
     private fun sequelsRow(): suspend () -> List<CardItem> = {
-        val crUsable = graph.auth.loggedIn.value
-        val crEnabled = Provider.CRUNCHYROLL in graph.providers.selected.value && crUsable
-        viewModelScope.launch { runCatching { graph.sequels.refresh(crEnabled) } }
+        val crEnabled = Provider.CRUNCHYROLL in graph.providers.selected.value && graph.auth.loggedIn.value
+        val before = graph.sequels.sequels.value
+        viewModelScope.launch {
+            runCatching {
+                graph.sequels.refresh(crEnabled)
+                if (graph.sequels.sequels.value != before) replaceRow(sequelsLoader, sequelCards())
+            }
+        }
+        sequelCards()
+    }
+
+    private suspend fun sequelCards(): List<CardItem> {
         CacheLoads.awaitAll()
+        val crUsable = graph.auth.loggedIn.value
         val sequels = graph.sequels.sequels.value
-        graph.prepareMalAnime(sequels.map { it.toAnime() })
+        val animes = sequels.map { it.toAnime() }
+        graph.prepareMalAnime(animes)
         val found = graph.availability.found.value
         val platforms = graph.watchPlatforms.found.value
-        sequels.map { info ->
+        return sequels.zip(animes).map { (info, anime) ->
+            // La date en premier : sur une affiche, la fin du sous-titre est coupée.
             val status = when (info.airing) {
-                "currently_airing" -> "en cours"
-                "not_yet_aired" -> "à venir"
-                else -> info.startYear?.toString() ?: "sortie"
+                "currently_airing" -> "En cours" + (anime.release?.let { " · depuis le $it".takeIf { _ -> info.startDate?.length == 10 } ?: " · $it" } ?: "")
+                "not_yet_aired" -> "À venir · " + (anime.release ?: "date inconnue")
+                else -> anime.release?.let { "Sorti · $it" } ?: "Déjà sorti"
             }
             malCardItem(
-                info.toAnime(), found[info.malId], platforms[info.malId], graph.providers.selected.value, crUsable,
-                subtitle = "Suite de « ${info.prequelTitle} » · $status",
-            ).card
+                anime, found[info.malId], platforms[info.malId], graph.providers.selected.value, crUsable,
+                subtitle = "$status\nSuite de « ${info.prequelTitle} »",
+            ).card.copy(subtitleLines = 4)
         }
     }
 

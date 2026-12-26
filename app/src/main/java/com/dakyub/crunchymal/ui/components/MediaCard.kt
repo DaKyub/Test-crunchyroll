@@ -153,7 +153,7 @@ fun MediaCard(
                 it,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+                maxLines = item.subtitleLines,
                 overflow = TextOverflow.Ellipsis,
             )
         }

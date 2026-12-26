@@ -89,7 +89,7 @@ suspend fun Graph.plexResumeCards(): List<Pair<CardItem, Long>> = plex.onDeck().
         episodeId = CardItem.PLEX_EPISODE + episode.ratingKey,
         progress = episode.duration.takeIf { it > 0 }?.let { (episode.viewOffset.toFloat() / it).coerceIn(0f, 1f) }?.takeIf { it > 0f },
         wide = true,
-        badges = listOf("Plex"),
+        badges = episode.deckBadges,
     ) to episode.lastViewedAt * 1000
 }
 

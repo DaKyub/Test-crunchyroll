@@ -305,6 +305,19 @@ fun SettingsScreen(onNavigate: (String) -> Unit = {}) {
                             settings.plexLinkFormat = linkFormat
                         }
                     }
+                    val profiles by graph.plex.profiles.collectAsState()
+                    var allProfiles by remember { mutableStateOf(graph.plex.allProfiles) }
+                    LaunchedEffect(Unit) { runCatching { graph.plex.refreshProfiles() } }
+                    FilterChip(selected = allProfiles, onClick = { allProfiles = !allProfiles; graph.plex.allProfiles = allProfiles }) {
+                        Text(if (allProfiles) "✓ « Reprendre » de tous les profils" else "« Reprendre » de tous les profils")
+                    }
+                    Text(
+                        (if (profiles.isEmpty()) "Aucun autre profil trouvé dans ton foyer Plex."
+                        else "Profils : " + profiles.joinToString(", ") { p -> p.name + (p.problem?.let { " ($it)" } ?: "") } + ".") +
+                            " Un épisode s'ouvre dans l'app Plex avec le profil qui y est actif : change de profil dans Plex avant de reprendre celui d'un autre.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         OutlinedButton(onClick = { sendDiagnostic("Diagnostic Plex") { graph.plex.diagnostic(context) + graph.plexLibrary.summary() } }) {
                             Text("Envoyer un diagnostic Plex")

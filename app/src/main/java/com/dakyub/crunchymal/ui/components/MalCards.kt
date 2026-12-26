@@ -223,7 +223,7 @@ private fun sequelStatus(
     val kind = sequelKind(anime)
     val year = anime.startYear?.takeIf { anime.airing != "not_yet_aired" }?.let { "$it · " }.orEmpty()
     val status = year + when {
-        anime.airing == "not_yet_aired" -> "Pas encore sortie" + (anime.startYear?.let { " · prévue $it" } ?: "")
+        anime.airing == "not_yet_aired" -> "Pas encore sorti · " + (anime.release ?: "date inconnue")
         availability?.crunchyroll != null && availability.adn != null -> "Sur Crunchyroll et ADN"
         availability?.crunchyroll != null -> "Sur Crunchyroll"
         availability?.adn != null -> "Sur ADN"

@@ -37,7 +37,12 @@ data class MalAnime(
     val episodeMinutes: Int? = null,
     /** Début de diffusion (« 2016-08-10 », parfois seulement « 2016-08 » ou « 2016 »). */
     val startDate: String? = null,
+    /** Saison de sortie d'après MAL (« 2027 spring »), parfois connue avant la date. */
+    val startSeason: String? = null,
 ) {
+    /** « 5 avr. 2027 (printemps) », « printemps 2027 », « 2027 »… ; null si MAL n'a aucune date. */
+    val release: String? get() = releaseLabel(startDate ?: startYear?.toString(), startSeason)
+
     val url: String get() = "https://myanimelist.net/anime/$malId"
 
     val allTitles: List<String>
@@ -51,6 +56,9 @@ private data class AltTitles(
     val en: String? = null,
     val ja: String? = null,
 )
+
+@Serializable
+private data class StartSeason(val year: Int = 0, val season: String = "")
 
 @Serializable
 private data class Genre(val name: String = "")
@@ -68,6 +76,7 @@ private data class Node(
     @SerialName("media_type") val mediaType: String? = null,
     @SerialName("num_episodes") val numEpisodes: Int? = null,
     @SerialName("start_date") val startDate: String? = null,
+    @SerialName("start_season") val startSeason: StartSeason? = null,
     val genres: List<Genre> = emptyList(),
     @SerialName("main_picture") val mainPicture: Picture? = null,
     val synopsis: String? = null,
@@ -91,6 +100,7 @@ private data class Node(
         airing = status?.takeIf { it.isNotBlank() },
         episodeMinutes = averageEpisodeDuration?.takeIf { it > 0 }?.let { (it + 30) / 60 },
         startDate = startDate?.takeIf { it.isNotBlank() },
+        startSeason = startSeason?.takeIf { it.year > 0 }?.let { "${it.year} ${it.season}" },
     )
 }
 
@@ -393,7 +403,7 @@ class MalApi(private val clientId: () -> String) {
     private companion object {
         const val LIST_STATUS_WITH_TAGS = "list_status{status,score,num_episodes_watched,updated_at,tags,finish_date}"
         const val BASE = "https://api.myanimelist.net/v2"
-        const val FIELDS = "id,title,alternative_titles,mean,num_scoring_users,media_type,num_episodes,start_date,genres,status"
+        const val FIELDS = "id,title,alternative_titles,mean,num_scoring_users,media_type,num_episodes,start_date,start_season,genres,status"
         const val MIN_INTERVAL_MS = 400L
         val FRANCHISE_RELATIONS = setOf("sequel", "prequel", "side_story", "parent_story", "full_story", "summary")
     }
