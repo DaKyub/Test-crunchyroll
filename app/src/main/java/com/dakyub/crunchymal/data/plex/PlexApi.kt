@@ -137,6 +137,9 @@ data class PlexItem(
     @SerialName("accountID") val accountId: Int? = null,
     /** « Reprendre » : profils Plex qui en sont à cet épisode (vide s'il n'y a qu'un profil). Ajouté par l'app. */
     val profiles: List<String> = emptyList(),
+    /** « Reprendre » : épisodes vus / au total dans la saison de l'épisode, pour ce profil (0 = inconnu). Ajouté par l'app. */
+    val seasonWatched: Int = 0,
+    val seasonTotal: Int = 0,
 ) {
     /** Badges de la carte « Reprendre » : « Plex », ou « Plex · Prénom » avec plusieurs profils. */
     val deckBadges: List<String> get() = listOf(if (profiles.isEmpty()) "Plex" else "Plex · " + profiles.joinToString(", "))
@@ -379,12 +382,12 @@ class PlexApi(context: Context) {
      * Liste complète, lue par pages de [PAGE] : certains serveurs n'envoient qu'une partie des éléments
      * d'une grande bibliothèque si on ne demande pas explicitement la suite.
      */
-    private suspend fun getAll(path: String): List<PlexItem> {
+    private suspend fun getAll(path: String, token: String? = null): List<PlexItem> {
         val out = mutableListOf<PlexItem>()
         var start = 0
         while (true) {
             val separator = if ('?' in path) '&' else '?'
-            val page = get("$path${separator}X-Plex-Container-Start=$start&X-Plex-Container-Size=$PAGE")
+            val page = get("$path${separator}X-Plex-Container-Start=$start&X-Plex-Container-Size=$PAGE", token)
             out += page.items
             start += page.items.size
             val total = page.totalSize ?: break
@@ -429,27 +432,62 @@ class PlexApi(context: Context) {
                 }
             }
         }
-        val ownName = _profiles.value.firstOrNull { it.own }?.name ?: "moi"
         if (others.isEmpty()) return@coroutineScope own.await()
-        (listOf(ownName to own.await()) + decks.awaitAll())
+        (listOf(ownProfileName to own.await()) + decks.awaitAll())
             .flatMap { (name, items) -> items.map { name to it } }
             .groupBy { it.second.ratingKey }.values
             .map { same -> same.maxBy { it.second.lastViewedAt }.second.copy(profiles = same.map { it.first }.distinct()) }
+            // Le compteur de vus n'a de sens que pour un seul profil.
+            .map { if (it.profiles.size > 1) it.copy(seasonWatched = 0, seasonTotal = 0) else it }
             .sortedByDescending { it.lastViewedAt }
     }
 
     /** On Deck d'un profil. Un épisode suivant jamais lu n'a pas de date : il prend celle de l'épisode qui le précède. */
     private suspend fun deck(token: String?): List<PlexItem> {
         var last = 0L
-        return get("/library/onDeck", token).items.filter { it.type == "episode" }.map { item ->
+        val items = get("/library/onDeck", token).items.filter { it.type == "episode" }.map { item ->
             if (item.lastViewedAt > 0) item.also { last = it.lastViewedAt } else item.copy(lastViewedAt = last)
+        }
+        // Épisodes déjà vus de chaque saison, en une seule requête ; sans réponse, les cartes n'ont pas de compteur.
+        val seasonKeys = items.mapNotNull { it.parentRatingKey }.distinct().ifEmpty { return items }
+        val seasons = try {
+            get("/library/metadata/" + seasonKeys.joinToString(","), token).items.associateBy { it.ratingKey }
+        } catch (e: IOException) {
+            emptyMap()
+        }
+        return items.map { item ->
+            seasons[item.parentRatingKey]?.let { item.copy(seasonWatched = it.viewedLeafCount, seasonTotal = it.leafCount) } ?: item
         }
     }
 
     suspend fun item(ratingKey: String): PlexItem? = get("/library/metadata/$ratingKey").items.firstOrNull()
 
     /** Tous les épisodes d'une série, dans l'ordre. */
-    suspend fun episodes(ratingKey: String): List<PlexItem> = getAll("/library/metadata/$ratingKey/allLeaves")
+    suspend fun episodes(ratingKey: String, token: String? = null): List<PlexItem> =
+        getAll("/library/metadata/$ratingKey/allLeaves", token)
+
+    /**
+     * Épisodes d'une série avec la progression de chaque profil lisible : le compte connecté d'abord, puis les
+     * autres. Un profil illisible est laissé de côté ; seule l'erreur du compte connecté est levée.
+     */
+    suspend fun episodesByProfile(ratingKey: String): List<Pair<String, List<PlexItem>>> = coroutineScope {
+        val own = async { episodes(ratingKey) }
+        val others = if (allProfiles) _profiles.value.filter { it.token != null } else emptyList()
+        val lists = others.map { p ->
+            async {
+                try {
+                    p.name to episodes(ratingKey, p.token)
+                } catch (e: IOException) {
+                    if (e is HttpException && e.code == 401) profilesAt = 0
+                    null
+                }
+            }
+        }
+        listOf(ownProfileName to own.await()) + lists.awaitAll().filterNotNull().filter { it.second.isNotEmpty() }
+    }
+
+    /** Nom du profil du compte connecté. */
+    val ownProfileName: String get() = _profiles.value.firstOrNull { it.own }?.name ?: "moi"
 
     /** En-têtes du contrôle à distance Plex (« Plex Companion ») : sondage du diagnostic. */
     private fun companionRequest(url: String) = Request.Builder().url(url)

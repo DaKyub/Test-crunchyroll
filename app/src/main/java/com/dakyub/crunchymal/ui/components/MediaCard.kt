@@ -162,6 +162,9 @@ fun MediaCard(
 
 val PlexColor = Color(0xFFE5A00D)
 
+/** Badge d'un épisode déjà vu. */
+const val WATCHED_BADGE = "✓ Vu"
+
 /** Libellé court et couleur du badge d'une plateforme. */
 // « Plex 1/3 » : saisons présentes sur le serveur / saisons de la série.
 fun platformBadge(name: String): Pair<String, Color> = if (name.startsWith("Plex ")) name to PlexColor else when (name) {
@@ -175,6 +178,7 @@ fun platformBadge(name: String): Pair<String, Color> = if (name.startsWith("Plex
     "Max" -> "Max" to Color(0xFF002BE7)
     "HIDIVE" -> "HIDIVE" to Color(0xFF00A3E0)
     "Plex" -> "Plex" to PlexColor
+    WATCHED_BADGE -> name to Color(0xFF2E7D32)
     else -> name.take(10) to Color(0xFF5A5A5A)
 }
 

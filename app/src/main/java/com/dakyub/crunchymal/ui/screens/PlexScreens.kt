@@ -1,5 +1,6 @@
 package com.dakyub.crunchymal.ui.screens
 
+import com.dakyub.crunchymal.ui.components.WATCHED_BADGE
 import com.dakyub.crunchymal.data.ratings.firstEpisodeNumber
 import com.dakyub.crunchymal.ui.components.rememberSeasonRatings
 import com.dakyub.crunchymal.ui.components.TrailerButton
@@ -283,7 +284,13 @@ data class PlexShowUi(
     val show: PlexItem? = null,
     val episodes: List<PlexItem> = emptyList(),
     val selectedSeason: Int = 0,
+    /** Épisodes avec la progression de chaque profil Plex (le compte connecté en premier) ; [episodes] : profil affiché. */
+    val profiles: List<Pair<String, List<PlexItem>>> = emptyList(),
+    val profile: String? = null,
 ) {
+    /** Épisodes vus par le compte connecté : seul son visionnage est reporté sur MAL. */
+    val ownWatched: Int get() = profiles.firstOrNull()?.second.orEmpty().count { it.watched }
+
     val seasons: List<Pair<Int, List<PlexItem>>> get() = episodes.groupBy { it.parentIndex ?: 1 }.toSortedMap().map { (k, v) -> k to v }
 
     /** Épisode à lancer : celui commencé, sinon le premier pas vu après le dernier vu. */
@@ -308,17 +315,22 @@ class PlexShowViewModel(private val graph: Graph, private val ratingKey: String)
             runCatching {
                 coroutineScope {
                     val show = async { graph.plex.item(ratingKey) }
-                    val episodes = async { graph.plex.episodes(ratingKey) }
+                    val episodes = async { graph.plex.episodesByProfile(ratingKey) }
                     show.await() to episodes.await()
                 }
-            }.onSuccess { (show, episodes) ->
+            }.onSuccess { (show, profiles) ->
                 val current = state.value
+                // Profil déjà choisi, sinon celui qui a regardé cette série en dernier (à défaut, le compte connecté).
+                val (name, episodes) = profiles.firstOrNull { it.first == current.profile }
+                    ?: profiles.maxBy { (_, list) -> list.maxOfOrNull { it.lastViewedAt } ?: 0L }
                 val seasons = episodes.groupBy { it.parentIndex ?: 1 }.toSortedMap().keys.toList()
                 val nextSeason = PlexShowUi(episodes = episodes).next?.parentIndex
                 state.value = current.copy(
                     loading = false,
                     show = show,
                     episodes = episodes,
+                    profiles = profiles,
+                    profile = name,
                     selectedSeason = if (current.show == null) seasons.indexOf(nextSeason).coerceAtLeast(0) else current.selectedSeason,
                 )
             }.onFailure { state.value = state.value.copy(loading = false, error = it.message ?: "Erreur Plex") }
@@ -328,6 +340,15 @@ class PlexShowViewModel(private val graph: Graph, private val ratingKey: String)
     /** Au retour de l'app Plex, on relit la progression. */
     fun onResume() {
         if (firstResume) firstResume = false else load()
+    }
+
+    /** Affiche la progression d'un autre profil, sur la saison de son prochain épisode. */
+    fun selectProfile(name: String) {
+        val current = state.value
+        val episodes = current.profiles.firstOrNull { it.first == name }?.second ?: return
+        val chosen = current.copy(profile = name, episodes = episodes)
+        val season = chosen.next?.parentIndex?.let { n -> chosen.seasons.indexOfFirst { it.first == n } } ?: -1
+        state.value = chosen.copy(selectedSeason = if (season >= 0) season else 0)
     }
 
     fun selectSeason(index: Int) { state.value = state.value.copy(selectedSeason = index) }
@@ -376,9 +397,10 @@ fun PlexShowScreen(ratingKey: String, onOpenSeries: (SeriesRef) -> Unit, onOpenM
             val listState = rememberLazyListState()
             val scope = rememberCoroutineScope()
             // Synchro MAL : épisodes vus sur Plex reportés sur la fiche MAL (option des réglages).
-            LaunchedEffect(record?.malId, watched) {
+            val ownWatched = state.ownWatched
+            LaunchedEffect(record?.malId, ownWatched) {
                 val malId = record?.malId ?: return@LaunchedEffect
-                runCatching { graph.malSync.sync(malId, watched) }.getOrNull()
+                runCatching { graph.malSync.sync(malId, ownWatched) }.getOrNull()
                     ?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
             }
             LazyColumn(
@@ -438,7 +460,18 @@ fun PlexShowScreen(ratingKey: String, onOpenSeries: (SeriesRef) -> Unit, onOpenM
                                 CompanionsButton(listOf(MalEntryChoice("Série", malKey)))
                                 TrailerButton(ref.malTitles, tmdbId = libraryShows.firstOrNull { it.ratingKey == ratingKey }?.tmdbId)
                                 OutlinedButton(onClick = { correcting = true }) { Text("Corriger MAL") }
+                                OtherSourceButtons(record?.malId, onOpenSeries)
                                 OutlinedButton(onClick = { vm.load() }) { Text("↻") }
+                            }
+                            // Plusieurs profils Plex : à qui sont les épisodes « vus » affichés.
+                            if (state.profiles.size > 1) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                                    state.profiles.forEach { (name, list) ->
+                                        FilterChip(selected = name == state.profile, onClick = { vm.selectProfile(name) }, colors = seasonChipColors(PlexOrange)) {
+                                            Text("$name · ${list.count { it.watched }}/${list.size} vus")
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -494,7 +527,7 @@ fun PlexShowScreen(ratingKey: String, onOpenSeries: (SeriesRef) -> Unit, onOpenM
                                     item = CardItem(
                                         series = SeriesRef(
                                             id = episode.ratingKey,
-                                            title = "${if (episode.watched) "✓ " else ""}${episode.episodeLabel} · ${episode.title}",
+                                            title = "${episode.episodeLabel} · ${episode.title}",
                                             wideUrl = graph.plex.image(episode.thumb, 400, 225),
                                         ),
                                         subtitle = listOfNotNull(
@@ -507,6 +540,7 @@ fun PlexShowScreen(ratingKey: String, onOpenSeries: (SeriesRef) -> Unit, onOpenM
                                             else -> null
                                         },
                                         wide = true,
+                                        badges = if (episode.watched) listOf(WATCHED_BADGE) else emptyList(),
                                     ),
                                     onClick = { PlexApp.open(context, graph.plex.machineId, episode.ratingKey, graph.settings.plexLinkFormat) },
                                     showMal = false,
@@ -525,6 +559,32 @@ fun PlexShowScreen(ratingKey: String, onOpenSeries: (SeriesRef) -> Unit, onOpenM
                 item { SequelsRow(setOfNotNull(record?.malId), null, onOpenSeries, onOpenMal) }
                 item { MalRecommendationsRow(record?.malId, onOpenSeries, onOpenMal) }
             }
+        }
+    }
+}
+
+/** Fiches Crunchyroll / ADN de la même série, si l'app les trouve : la progression y est suivie à part. */
+@Composable
+private fun OtherSourceButtons(malId: Int?, onOpenSeries: (SeriesRef) -> Unit) {
+    val graph = LocalGraph.current
+    val availability by graph.availability.found.collectAsState()
+    val selected by graph.providers.selected.collectAsState()
+    val crUsable = graph.auth.loggedIn.collectAsState().value && Provider.CRUNCHYROLL in selected
+    LaunchedEffect(malId) {
+        val id = malId ?: return@LaunchedEffect
+        if (id !in graph.availability.found.value) {
+            runCatching { graph.mal.details(id) }.getOrNull()?.let { graph.availability.request(it, crunchyrollEnabled = crUsable) }
+        }
+    }
+    val found = malId?.let { availability[it] } ?: return
+    found.crunchyroll?.takeIf { crUsable }?.let { cr ->
+        OutlinedButton(onClick = { onOpenSeries(SeriesRef(cr.id, cr.title, cr.slug, cr.posterUrl, provider = Provider.CRUNCHYROLL)) }) {
+            Text("Fiche Crunchyroll")
+        }
+    }
+    found.adn?.takeIf { Provider.ADN in selected }?.let { adn ->
+        OutlinedButton(onClick = { onOpenSeries(SeriesRef(adn.id, adn.title, posterUrl = adn.posterUrl, provider = Provider.ADN)) }) {
+            Text("Fiche ADN")
         }
     }
 }

@@ -1,5 +1,7 @@
 package com.dakyub.crunchymal.ui.screens
 
+import com.dakyub.crunchymal.data.plexShowKey
+import com.dakyub.crunchymal.data.mal.TitleMatcher
 import com.dakyub.crunchymal.data.SeriesRef
 import com.dakyub.crunchymal.Graph
 import com.dakyub.crunchymal.data.CardItem
@@ -50,6 +52,50 @@ private fun List<Dated>.filled(): List<Dated> {
     }
 }
 
+/** Service d'une carte « Reprendre ». */
+private val CardItem.source: String get() = if (plexEpisodeKey != null) "Plex" else series.provider.label
+
+/**
+ * Une série commencée sur plusieurs services (Crunchyroll, ADN, Plex) ne donne qu'une carte : celle du service
+ * regardé en dernier, avec les badges des autres et l'épisode où l'on en est chez eux. Les cartes de deux profils
+ * Plex différents restent séparées ; une carte Crunchyroll / ADN rejoint celle du profil connecté s'il en a une.
+ * [cards] : du plus récent au plus ancien.
+ */
+private fun Graph.mergeSources(cards: List<CardItem>): List<CardItem> {
+    val records = mal.records.value
+    val index = plexLibrary.index.value
+    // Identités d'une série : série Plex, fiche MAL et titres normalisés. Une seule en commun suffit.
+    val ids = cards.map { card ->
+        val malId = records[card.series.malKey]?.malId
+        val plexKey = card.series.plexShowKey ?: index.find(malId, listOf(card.series.title) + card.series.malTitles)?.ratingKey
+        val titles = (card.series.malTitles + plexKey?.let(plexLibrary::extraTitles).orEmpty())
+            .map { TitleMatcher.normalize(it) }.filter { it.length >= 3 }
+        (listOfNotNull(plexKey?.let { "plex:$it" }, malId?.let { "mal:$it" }) + titles.map { "t:$it" }).toSet()
+    }
+    val ownBadge = "Plex · ${plex.ownProfileName}"
+    val groups = mutableListOf<MutableList<Int>>()
+    for (i in cards.indices) {
+        val same = groups.filter { g -> g.any { j -> ids[i].any { it in ids[j] } } && g.none { j -> cards[j].source == cards[i].source } }
+        // Plusieurs profils Plex sur cette série : de préférence celui du compte connecté.
+        val group = same.firstOrNull { g -> g.any { j -> ownBadge in cards[j].badges } } ?: same.firstOrNull()
+        if (group != null) group += i else groups += mutableListOf(i)
+    }
+    return groups.map { group ->
+        val main = cards[group.first()]
+        val others = group.drop(1).map { cards[it] }
+        if (others.isEmpty()) return@map main
+        fun badges(card: CardItem) = card.badges.ifEmpty { listOf(card.series.provider.label) }
+        val elsewhere = others.joinToString(" · ") { o ->
+            "${o.source} : ${o.subtitle.orEmpty().lineSequence().first().removePrefix("Suite · ").removePrefix("Continuer · ")}"
+        }
+        main.copy(
+            badges = (badges(main) + others.flatMap(::badges)).distinct(),
+            subtitle = listOfNotNull(main.subtitle, elsewhere).joinToString("\n"),
+            subtitleLines = main.subtitleLines + 2,
+        )
+    }
+}
+
 /**
  * « Reprendre » unique : Crunchyroll, ADN et Plex mêlés, du plus récemment regardé au plus ancien.
  * Lève l'erreur d'un service seulement si aucun n'a rien renvoyé.
@@ -71,7 +117,7 @@ suspend fun Graph.resumeCards(background: CoroutineScope, providers: Set<Provide
     val parts = listOf(crPart.await(), adnPart.await(), plexPart.await())
     val merged = parts.flatMap { it.getOrDefault(emptyList()).filled() }.sortedByDescending { it.second }.map { it.first }
     if (merged.isEmpty()) parts.firstNotNullOfOrNull { it.exceptionOrNull() }?.let { throw it }
-    merged
+    mergeSources(merged)
 }
 
 /** « Reprendre » Plex (On Deck) : épisodes en cours ou suivants, ouverts dans l'app Plex. */
@@ -85,7 +131,9 @@ suspend fun Graph.plexResumeCards(): List<Pair<CardItem, Long>> = plex.onDeck().
             posterUrl = plex.image(episode.grandparentThumb, 240, 360),
             malKeyOverride = "plex:$showKey",
         ),
-        subtitle = (if (episode.viewOffset > 0) "Continuer" else "Suite") + " · ${episode.episodeLabel} · ${episode.title}",
+        subtitle = (if (episode.viewOffset > 0) "Continuer" else "Suite") + " · ${episode.episodeLabel} · ${episode.title}" +
+            if (episode.seasonTotal > 0) "\nSaison ${episode.parentIndex ?: "?"} : ${episode.seasonWatched}/${episode.seasonTotal} vus" else "",
+        subtitleLines = if (episode.seasonTotal > 0) 3 else 1,
         episodeId = CardItem.PLEX_EPISODE + episode.ratingKey,
         progress = episode.duration.takeIf { it > 0 }?.let { (episode.viewOffset.toFloat() / it).coerceIn(0f, 1f) }?.takeIf { it > 0f },
         wide = true,
