@@ -115,6 +115,9 @@ private data class TmdbVideos(val results: List<TmdbVideo> = emptyList())
 @Serializable
 private data class TmdbFind(@SerialName("tv_results") val tvResults: List<TmdbShowLite> = emptyList())
 
+/** Bandes-annonces trouvées (identifiants YouTube) : en français, et la meilleure dans une autre langue. */
+data class TrailerVideos(val french: String? = null, val other: String? = null)
+
 /** Fiche TMDB d'une série : titre anglais, titre original et nombre de saisons (hors spéciaux). */
 data class TmdbTvInfo(val name: String, val originalName: String, val seasons: Int)
 
@@ -400,31 +403,31 @@ class WatchPlatformsRepository(context: Context, private val settings: Settings)
     }
 
     /**
-     * Bande-annonce YouTube (identifiant de vidéo) d'une série ou d'un film : [tmdbId] s'il est connu, sinon
-     * recherche par [titles]. Français d'abord, puis anglais, japonais ; bande-annonce plutôt que teaser.
+     * Bande-annonce YouTube d'une série ou d'un film : [tmdbId] s'il est connu, sinon recherche par [titles].
+     * TMDB ne donne qu'une langue par vidéo et ne dit rien des sous-titres : une VOSTFR n'y est pas reconnaissable.
      */
-    suspend fun trailer(titles: List<String>, movie: Boolean = false, tmdbId: Int? = null): String? {
-        if (settings.tmdbKey.isBlank()) return null
+    suspend fun trailer(titles: List<String>, movie: Boolean = false, tmdbId: Int? = null): TrailerVideos {
+        if (settings.tmdbKey.isBlank()) return TrailerVideos()
         val kind = if (movie) "movie" else "tv"
-        val id = tmdbId ?: findTmdbId(titles, kind) ?: return null
+        val id = tmdbId ?: findTmdbId(titles, kind) ?: return TrailerVideos()
         val videos = runCatching {
             Http.json.decodeFromString<TmdbVideos>(tmdb("$kind/$id/videos") {
                 setQueryParameter("language", "fr-FR")
                 addQueryParameter("include_video_language", "fr,en,ja,null")
             }).results
-        }.getOrNull().orEmpty()
-        val languages = listOf("fr", "en", "ja")
-        return videos
-            .filter { it.site == "YouTube" && it.key.isNotBlank() }
-            .sortedWith(
+        }.getOrNull().orEmpty().filter { it.site == "YouTube" && it.key.isNotBlank() }
+        val languages = listOf("en", "ja")
+        return TrailerVideos(
+            french = videos.filter { it.language == "fr" && it.type == "Trailer" }.minByOrNull { if (it.official) 0 else 1 }?.key,
+            // Le type d'abord : une vraie bande-annonce passe avant un extrait, quelle que soit sa langue.
+            other = videos.filter { it.language != "fr" && it.type in listOf("Trailer", "Teaser") }.sortedWith(
                 compareBy(
-                    { languages.indexOf(it.language).let { i -> if (i < 0) languages.size else i } },
                     { it.type != "Trailer" },
-                    { it.type != "Teaser" },
+                    { languages.indexOf(it.language).let { i -> if (i < 0) languages.size else i } },
                     { !it.official },
                 )
-            )
-            .firstOrNull()?.key
+            ).firstOrNull()?.key,
+        )
     }
 
     /** Série (ou film) TMDB la plus proche de [titles], de préférence une animation japonaise. */
