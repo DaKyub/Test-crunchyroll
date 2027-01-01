@@ -564,7 +564,7 @@ fun HomeScreen(
     val providers by graph.providers.selected.collectAsState()
     val adnLoggedIn by graph.adn.loggedIn.collectAsState()
     val malLoggedIn by graph.malAuth.loggedIn.collectAsState()
-    var tonightOpen by remember { mutableStateOf(false) }
+    var tonightOpen by remember { mutableStateOf(takeTonightReopen()) }
     if (tonightOpen) {
         TonightDialog(onDismiss = { tonightOpen = false }, onOpenSeries = onOpenSeries, onOpenMal = onOpenMal, onOpenPlexShow = onOpenPlexShow)
     }
